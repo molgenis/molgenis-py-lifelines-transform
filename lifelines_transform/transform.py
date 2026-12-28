@@ -1,297 +1,194 @@
+import csv
+import io
 import logging
-import numpy as np
-import pandas as pd
+from pathlib import Path
 
-from os import path
+import pandas as pd
 
 log = logging.getLogger('transform')
 
+SOURCE_COLUMNS = {
+    'agegroup.csv': ['AGEGROUP_ID', 'LABEL'],
+    'gender.csv': ['GENDER_ID', 'LABEL'],
+    'assessment.csv': ['ASSESSMENT_ID', 'NAME'],
+    'variant.csv': ['VARIANT_ID', 'NAME', 'ASSESSMENT_ID'],
+    'variable.csv': [
+        'VARIABLE_ID', 'VARIABLE_NAME', 'LABEL', 'SUBVARIABLE_OF', 'DEFINITION_EN', 'DEFINITION_NL',
+        'SECTION_NAME', 'SUBSECTION_NAME', 'ALT_SECTION_NAME', 'ALT_SUBSECTION_NAME', 'WIKI_HYPERLINK'
+    ],
+    'variable-enumeration.csv': ['VARIABLE_ID', 'ENUMERATION_CODE', 'ENUMERATION_NL', 'ENUMERATION_EN'],
+    'whatwhen.csv': ['VARIABLE_ID', 'VARIANT_ID'],
+    'who.csv': [
+        'PARTICIPANT_ID', 'GENDER', 'AGE_GROUP_AT1A', 'AGE_GROUP_AT2A', 'AGE_GROUP_AT3A', 'DATE_OF_BIRTH',
+        'SUBCOHORTDAG3', 'SUBCOHORTDEEP', 'SUBCOHORTGWAS', 'SUBCOHORTUGLI'
+    ],
+    'whowhen.csv': ['PARTICIPANT_ID', 'VARIANT_ID'],
+}
 
-class Transform:
-    def __init__(self, config, s3_folder):
-        self.config = config
-        self.s3data_dir = path.join(self.config['src_dir'], s3_folder)
 
-    def _subsection_list(self, x):
-        colnames = ['subsection_id', 'alt_subsection_id']
-        subsections = [str(int(x[colname])) for colname in colnames if not np.isnan(x[colname])]
-        return ','.join(subsections)
+class SourceDataError(Exception):
+    pass
 
-    def transform_data(self):
-        log.info('[transform] lifelines (csv) to molgenis (tsv):')
-        self.transform_agegroup()
-        self.transform_gendergroup()
-        self.transform_assessment()
 
-        sections = self.transform_section()
-        subsections = self.transform_sub_section()
+class Source:
+    """The raw Lifelines csv files, read as text so that ids and codes are never changed."""
 
-        self.transform_tree(sections, subsections)
-        self.transform_subsection_variable(subsections)
+    def __init__(self, folder, allow_missing_label=False):
+        self.folder = Path(folder)
+        self.allow_missing_label = allow_missing_label
 
-        self.transform_variable_enum()
-        self.transform_variant()
-        self.transform_variable_whatwhen(subsections)
+    def read(self, filename):
+        path = self.folder / filename
+        if not path.is_file():
+            raise SourceDataError('Missing source file: %s' % path)
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False, encoding='utf-8-sig')
+        if filename == 'variable.csv' and 'LABEL' not in frame and self.allow_missing_label:
+            log.warning('[transform] variable.csv has no LABEL column, labels will be empty')
+            frame['LABEL'] = ''
+        missing = [column for column in SOURCE_COLUMNS[filename] if column not in frame]
+        if missing:
+            raise SourceDataError('%s misses columns: %s' % (filename, ', '.join(missing)))
+        if frame.empty:
+            raise SourceDataError('%s has no rows' % filename)
+        return frame[SOURCE_COLUMNS[filename]].apply(lambda column: column.str.strip())
 
-        who = self.transform_who()
-        self.transform_whowhen(who)
 
-    def transform_agegroup(self):
-        log.info(' - agegroup.tsv')
-        age_group = pd.read_csv(
-            path.join(self.s3data_dir, 'agegroup.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        age_group.rename(columns={'AGEGROUP_ID': 'id', 'LABEL': 'name'}, inplace=True)
-        age_group.to_csv(path.join(self.config['target_dir'], 'age_group.tsv'), sep='\t', index=False)
+def encode_list(values):
+    """Encode values as one EMX2 array cell. Values that contain a comma are quoted."""
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator='').writerow(values)
+    return buffer.getvalue()
 
-    def transform_gendergroup(self):
-        log.info(' - gender_group.tsv')
-        gender_group = pd.read_csv(
-            path.join(self.s3data_dir, 'gender.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        gender_group.rename(
-            columns={'GENDER_ID': 'id', 'LABEL': 'name'},
-            inplace=True
-        )
-        gender_group['name'] = gender_group['name'].str.lower()
-        gender_group.to_csv(path.join(self.config['target_dir'], 'gender_group.tsv'), sep='\t', index=False)
 
-    def transform_assessment(self):
-        log.info(' - assessment.tsv')
-        assessment = pd.read_csv(
-            path.join(self.s3data_dir, 'assessment.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        assessment.rename(columns={'ASSESSMENT_ID': 'id', 'NAME': 'name'}, inplace=True)
-        assessment.to_csv(path.join(self.config['target_dir'], 'assessment.tsv'), sep='\t', index=False)
+def _check_unique(frame, columns, filename):
+    duplicates = frame[frame.duplicated(columns)]
+    if not duplicates.empty:
+        raise SourceDataError('%s has %d duplicate keys (%s), for example: %s' % (
+            filename, len(duplicates), ', '.join(columns), duplicates.iloc[0][columns].to_list()))
 
-    def transform_section(self):
-        log.info(' - section.tsv')
-        variable = pd.read_csv(
-            path.join(self.s3data_dir, 'variable.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        sections = pd.concat(objs=[
-            variable[['SECTION_NAME']],
-            variable[['ALT_SECTION_NAME']].rename(columns={'ALT_SECTION_NAME': 'SECTION_NAME'})
-        ]).dropna().drop_duplicates().sort_values(by=['SECTION_NAME'])\
-            .rename(columns={'SECTION_NAME': 'name'}).reset_index()
-        sections['id'] = sections.index
-        sections.to_csv(
-            path.join(self.config['target_dir'], 'section.tsv'),
-            columns=['id', 'name'], sep='\t', index=False
-        )
 
-        return sections
+def _check_reference(values, allowed, description):
+    unknown = sorted(set(values) - set(allowed) - {''})
+    if unknown:
+        raise SourceDataError('%s: %d unknown values, for example: %s' % (description, len(unknown), unknown[:5]))
 
-    def transform_sub_section(self):
-        log.info(' - sub_section.tsv')
-        variable = pd.read_csv(
-            path.join(self.s3data_dir, 'variable.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        subsections = pd.concat(objs=[
-            variable[['SUBSECTION_NAME', 'WIKI_HYPERLINK']],
-            variable[['ALT_SUBSECTION_NAME', 'WIKI_HYPERLINK']]
-            .rename(columns={'ALT_SUBSECTION_NAME': 'SUBSECTION_NAME'}),
-        ]).dropna(how='all', subset=['SUBSECTION_NAME']) \
-          .drop_duplicates(subset=['SUBSECTION_NAME']) \
-          .sort_values(by=['SUBSECTION_NAME']) \
-          .rename(columns={'SUBSECTION_NAME': 'name'}) \
-          .rename(columns={'WIKI_HYPERLINK': 'wiki'}) \
-          .reset_index()
-        subsections['id'] = subsections.index
-        subsections.to_csv(
-            path.join(self.config['target_dir'], 'sub_section.tsv'),
-            columns=['id', 'name', 'wiki'], sep='\t', index=False
-        )
 
-        subsections.drop(columns=['wiki'], inplace=True)
+def _map_codes(column, codes, description):
+    _check_reference(column, codes, description)
+    return column.map({**codes, '': ''})
 
-        return subsections
 
-    def transform_variable_enum(self):
-        log.info(' - variable_enum.tsv')
-        variable_enum = pd.read_csv(
-            path.join(self.s3data_dir, 'variable-enumeration.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode'], na_filter=False
-        )
-        variable_enum.rename(columns={
-            'VARIABLE_ID': 'variable',
-            'ENUMERATION_CODE': 'code',
-            'ENUMERATION_NL': 'label_nl',
+def _section_pairs(variable):
+    """All (section, subsection, variable) combinations, for the main and the alternative location."""
+    columns = {'SECTION_NAME': 'section', 'SUBSECTION_NAME': 'subsection', 'VARIABLE_ID': 'variable'}
+    main = variable[list(columns)].rename(columns=columns)
+    alternative_columns = {
+        'ALT_SECTION_NAME': 'section', 'ALT_SUBSECTION_NAME': 'subsection', 'VARIABLE_ID': 'variable'
+    }
+    alternative = variable[list(alternative_columns)].rename(columns=alternative_columns)
+    pairs = pd.concat([main, alternative])
+    return pairs[(pairs['section'] != '') & (pairs['subsection'] != '')].drop_duplicates()
+
+
+def _group_lists(frame, key, value, sort_key=None):
+    unique = frame[[key, value]].drop_duplicates()
+    return unique.groupby(key)[value].agg(lambda values: encode_list(sorted(values, key=sort_key)))
+
+
+def transform_labels(frame, label_column='LABEL'):
+    return pd.DataFrame({'name': frame[label_column], 'order': range(1, len(frame) + 1)})
+
+
+def transform_subsections(variable, pairs):
+    subsections = _group_lists(pairs, 'subsection', 'section').rename('sections').reset_index()
+    subsections = subsections.rename(columns={'subsection': 'name'})
+    # The wiki link of a variable describes its main subsection, not the alternative one.
+    wiki = variable[variable['WIKI_HYPERLINK'] != ''].drop_duplicates('SUBSECTION_NAME')
+    wiki = wiki.set_index('SUBSECTION_NAME')['WIKI_HYPERLINK']
+    subsections['wiki'] = subsections['name'].map(wiki).fillna('')
+    return subsections
+
+
+def transform_variables(variable, pairs, what_when):
+    result = variable.rename(columns={
+        'VARIABLE_ID': 'id', 'VARIABLE_NAME': 'name', 'LABEL': 'label', 'DEFINITION_EN': 'definition_en',
+        'DEFINITION_NL': 'definition_nl', 'SUBVARIABLE_OF': 'subvariable_of'
+    })
+    result['subsections'] = result['id'].map(_group_lists(pairs, 'variable', 'subsection')).fillna('')
+    result['variants'] = result['id'].map(_group_lists(what_when, 'VARIABLE_ID', 'VARIANT_ID', int)).fillna('')
+    return result[['id', 'name', 'label', 'definition_en', 'definition_nl', 'subsections', 'variants',
+                   'subvariable_of']]
+
+
+def transform_who(who, who_when, genders, age_groups):
+    """Replace the participant id by a row number, so that no source identifier leaves this function."""
+    unknown = ~who_when['PARTICIPANT_ID'].isin(who['PARTICIPANT_ID'])
+    if unknown.any():
+        log.warning('[transform] skipped %d whowhen.csv rows of participants that are not in who.csv', unknown.sum())
+    variants = _group_lists(who_when[~unknown], 'PARTICIPANT_ID', 'VARIANT_ID', int)
+    return pd.DataFrame({
+        'll_nr': range(len(who)),
+        'gender_group': _map_codes(who['GENDER'], genders, 'who.csv GENDER'),
+        'age_group_at_1a': _map_codes(who['AGE_GROUP_AT1A'], age_groups, 'who.csv AGE_GROUP_AT1A'),
+        'age_group_at_2a': _map_codes(who['AGE_GROUP_AT2A'], age_groups, 'who.csv AGE_GROUP_AT2A'),
+        'age_group_at_3a': _map_codes(who['AGE_GROUP_AT3A'], age_groups, 'who.csv AGE_GROUP_AT3A'),
+        'year_of_birth': who['DATE_OF_BIRTH'],
+        'subcohortgwas_group': who['SUBCOHORTGWAS'],
+        'subcohortugli_group': who['SUBCOHORTUGLI'],
+        'subcohortdeep_group': who['SUBCOHORTDEEP'],
+        'subcohortdag3_group': who['SUBCOHORTDAG3'],
+        'variants': who['PARTICIPANT_ID'].map(variants).fillna(''),
+    })
+
+
+def _validate(tables):
+    for filename, key in {
+        'assessment.csv': ['ASSESSMENT_ID'],
+        'variant.csv': ['VARIANT_ID'],
+        'variable.csv': ['VARIABLE_ID'],
+        'variable-enumeration.csv': ['VARIABLE_ID', 'ENUMERATION_CODE'],
+        'who.csv': ['PARTICIPANT_ID'],
+    }.items():
+        _check_unique(tables[filename], key, filename)
+
+    variants = tables['variant.csv']['VARIANT_ID']
+    variables = tables['variable.csv']['VARIABLE_ID']
+    _check_reference(tables['variant.csv']['ASSESSMENT_ID'], tables['assessment.csv']['ASSESSMENT_ID'],
+                     'variant.csv ASSESSMENT_ID')
+    _check_reference(tables['variable.csv']['SUBVARIABLE_OF'], variables, 'variable.csv SUBVARIABLE_OF')
+    _check_reference(tables['variable-enumeration.csv']['VARIABLE_ID'], variables,
+                     'variable-enumeration.csv VARIABLE_ID')
+    _check_reference(tables['whatwhen.csv']['VARIABLE_ID'], variables, 'whatwhen.csv VARIABLE_ID')
+    _check_reference(tables['whatwhen.csv']['VARIANT_ID'], variants, 'whatwhen.csv VARIANT_ID')
+    _check_reference(tables['whowhen.csv']['VARIANT_ID'], variants, 'whowhen.csv VARIANT_ID')
+
+
+def transform(source):
+    """Return the EMX2 tables as a dict of table name to DataFrame."""
+    raw = {filename: source.read(filename) for filename in SOURCE_COLUMNS}
+    _validate(raw)
+
+    # EMX1 already showed the gender in lower case, orders use the capitalised name.
+    raw['gender.csv']['LABEL'] = raw['gender.csv']['LABEL'].str.capitalize()
+    genders = dict(raw['gender.csv'].itertuples(index=False))
+    age_groups = dict(raw['agegroup.csv'].itertuples(index=False))
+    pairs = _section_pairs(raw['variable.csv'])
+
+    tables = {
+        'Age group': transform_labels(raw['agegroup.csv']),
+        'Gender': transform_labels(raw['gender.csv']),
+        'Assessment': raw['assessment.csv'].rename(columns={'ASSESSMENT_ID': 'id', 'NAME': 'name'}),
+        'Variant': raw['variant.csv'].rename(
+            columns={'VARIANT_ID': 'id', 'NAME': 'name', 'ASSESSMENT_ID': 'assessment_id'}),
+        'Section': pd.DataFrame({'name': sorted(pairs['section'].unique())}),
+        'Subsection': transform_subsections(raw['variable.csv'], pairs),
+        'Variable': transform_variables(raw['variable.csv'], pairs, raw['whatwhen.csv']),
+        'Variable enum': raw['variable-enumeration.csv'].rename(columns={
+            'VARIABLE_ID': 'variable', 'ENUMERATION_CODE': 'code', 'ENUMERATION_NL': 'label_nl',
             'ENUMERATION_EN': 'label_en'
-        }, inplace=True)
-        variable_enum.to_csv(path.join(self.config['target_dir'], 'variable_enum.tsv'), sep='\t', index=False)
-
-    def transform_variant(self):
-        log.info(' - variant.tsv')
-        df = pd.read_csv(
-            path.join(self.s3data_dir, 'variant.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        df.rename(columns={'VARIANT_ID': 'id', 'NAME': 'name', 'ASSESSMENT_ID': 'assessment_id'}, inplace=True)
-        df.to_csv(
-            path.join(self.config['target_dir'], 'variant.tsv'),
-            columns=['id', 'name', 'assessment_id'], sep='\t', index=False, float_format='%.f'
-        )
-
-    def transform_variable_whatwhen(self, subsections):
-        log.info(' - variable.tsv')
-        variable = pd.read_csv(
-            path.join(self.s3data_dir, 'variable.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-
-        variable = pd.merge(variable, subsections, left_on='SUBSECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'subsection_id'})
-
-        variable = pd.merge(variable, subsections, left_on='ALT_SUBSECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'alt_subsection_id'})
-
-        variable['subsections'] = variable.apply(self._subsection_list, axis=1)
-
-        variable.rename(
-            columns={
-                'VARIABLE_ID': 'id',
-                'VARIABLE_NAME': 'name',
-                'LABEL': 'label',
-                'DEFINITION_EN': 'definition_en',
-                'DEFINITION_NL': 'definition_nl',
-                'SUBVARIABLE_OF': 'subvariable_of'
-            }, inplace=True
-        )
-
-        what_when = pd.read_csv(
-            path.join(self.s3data_dir, 'whatwhen.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        what_when.rename(columns={'VARIABLE_ID': 'id', 'VARIANT_ID': 'variant_id'}, inplace=True)
-        grouped = what_when.groupby('id').agg(
-            variants=(
-                'variant_id', lambda ids: ','.join(np.unique(ids.map(str)))
-            )
-        ).reset_index()
-
-        variable = pd.merge(variable, grouped, on='id', how='left')
-        variable.to_csv(
-            path.join(self.config['target_dir'], 'variable.tsv'),
-            columns=[
-                'id', 'name', 'label', 'variants', 'definition_en',
-                'definition_nl', 'subvariable_of', 'subsections'
-            ],
-            sep='\t', index=False, float_format='%.f'
-        )
-        return variable
-
-    def transform_tree(self, sections, subsections):
-        log.info(' - tree.tsv')
-        variable = pd.read_csv(
-            path.join(self.s3data_dir, 'variable.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        ).astype({
-            'ALT_SECTION_NAME': 'object',
-            'ALT_SUBSECTION_NAME': 'object',
-        })
-
-        section_tree = pd.merge(variable, sections, left_on='SECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'section_id'})
-        section_tree = pd.merge(section_tree, subsections, left_on='SUBSECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'subsection_id'})
-
-        alt_section_tree = pd.merge(variable, sections, left_on='ALT_SECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'section_id'})
-        alt_section_tree = pd.merge(
-            alt_section_tree, subsections, left_on='ALT_SUBSECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'subsection_id'})
-
-        tree = pd.concat(objs=[
-            section_tree[['section_id', 'subsection_id']],
-            alt_section_tree[['section_id', 'subsection_id']],
-        ], sort=False).dropna().astype({
-            'section_id': 'int32',
-            'subsection_id': 'int32',
-        }).sort_values(by=['section_id', 'subsection_id']).drop_duplicates().reset_index()
-
-        tree.to_csv(
-            path.join(self.config['target_dir'], 'tree.tsv'),
-            columns=['section_id', 'subsection_id'], sep='\t', index_label='id'
-        )
-        return tree
-
-    def transform_subsection_variable(self, subsections):
-        log.info(' - subsection_variable.tsv')
-
-        variable = pd.read_csv(
-            path.join(self.s3data_dir, 'variable.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        ).astype({
-            'ALT_SECTION_NAME': 'object',
-            'ALT_SUBSECTION_NAME': 'object',
-        })
-
-        subvars = pd.merge(variable, subsections, left_on='SUBSECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'subsection_id', 'VARIABLE_ID': 'variable_id'})
-
-        alt_subvars = pd.merge(variable, subsections, left_on='ALT_SUBSECTION_NAME', right_on='name', how='left')\
-            .rename(columns={'id': 'subsection_id', 'VARIABLE_ID': 'variable_id'})
-
-        subsection_variable = pd.concat(objs=[
-            subvars[['subsection_id', 'variable_id']],
-            alt_subvars[['subsection_id', 'variable_id']]
-        ], sort=False).dropna().astype({'subsection_id': 'int32', 'variable_id': 'int32'})\
-            .sort_values(by=['subsection_id', 'variable_id']).drop_duplicates().reset_index()
-        subsection_variable.to_csv(
-            path.join(self.config['target_dir'], 'subsection_variable.tsv'),
-            columns=['subsection_id', 'variable_id'], sep='\t', index_label='id'
-        )
-        return subsection_variable
-
-    def transform_who(self):
-        log.info(' - who.tsv')
-        who = pd.read_csv(
-            path.join(self.s3data_dir, 'who.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        who.rename(
-            columns={
-                'GENDER': 'gender_group',
-                'AGE_GROUP_AT1A': 'age_group_at_1a',
-                'AGE_GROUP_AT2A': 'age_group_at_2a',
-                'AGE_GROUP_AT3A': 'age_group_at_3a',
-                'DATE_OF_BIRTH': 'year_of_birth',
-                'SUBCOHORTDAG3': 'subcohortdag3_group',
-                'SUBCOHORTDEEP': 'subcohortdeep_group',
-                'SUBCOHORTGWAS': 'subcohortgwas_group',
-                'SUBCOHORTUGLI': 'subcohortugli_group'
-            },
-            inplace=True
-        )
-        who.to_csv(
-            path.join(self.config['target_dir'], 'who.tsv'),
-            columns=[
-                'gender_group', 'age_group_at_1a', 'age_group_at_2a', 'age_group_at_3a', 'year_of_birth',
-                'subcohortgwas_group', 'subcohortugli_group', 'subcohortdeep_group', 'subcohortdag3_group'
-            ],
-            float_format='%.f', sep='\t',
-            index_label='ll_nr'
-        )
-        return who
-
-    def transform_whowhen(self, who):
-        log.info(' - who_when.tsv')
-        who_when = pd.read_csv(
-            path.join(self.s3data_dir, 'whowhen.csv'),
-            engine='python', error_bad_lines=not self.config['debug_mode']
-        )
-        who['ll_nr'] = who.index
-
-        who_when = pd.merge(who, who_when, on='PARTICIPANT_ID', how='inner')
-        who_when.rename(columns={'VARIANT_ID': 'variant_id'}, inplace=True)
-        who_when.to_csv(
-            path.join(self.config['target_dir'], 'who_when.tsv'),
-            sep='\t', index_label='id', columns=['ll_nr', 'variant_id']
-        )
-        return who_when
+        }),
+        'Who': transform_who(raw['who.csv'], raw['whowhen.csv'], genders, age_groups),
+    }
+    for name, table in tables.items():
+        log.info('[transform] %s: %d rows', name, len(table))
+    return tables

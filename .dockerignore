@@ -7,3 +7,5 @@ generated
 catalog
 dist
 LifelinesTransform.egg-info
+.venv
+.git

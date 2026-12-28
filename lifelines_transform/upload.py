@@ -1,122 +1,137 @@
 import logging
-import json
-import os
-import polling
-import requests
-from shutil import copyfile
+import time
 import zipfile
+from io import StringIO
+from pathlib import Path
+
+import pandas as pd
+from molgenis_emx2_pyclient import Client
+
+from lifelines_transform.config import PROJECT_DIR
 
 log = logging.getLogger('transform')
 
-class Upload:
+TABLE_KEYS = {
+    'Age group': ['name'],
+    'Gender': ['name'],
+    'Assessment': ['id'],
+    'Variant': ['id'],
+    'Section': ['name'],
+    'Subsection': ['name'],
+    'Variable': ['id'],
+    'Variable enum': ['variable', 'code'],
+    'Who': ['ll_nr'],
+}
+POLL_SECONDS = 2
+MAX_UNREADABLE_POLLS = 10
 
-    def __init__(self, config):
-        self.config = config
-        self.json_headers = {'Content-Type': 'application/json', 'x-molgenis-token': self.config['molgenis']['token']}
-        self.zip_src = os.path.join(os.path.join(self.config['project_dir'], 'lifelines.zip'))
 
-        self.entities = [
-            'lifelines_age_group',
-            'lifelines_assessment',
-            'lifelines_gender_group',
-            'lifelines_section',
-            'lifelines_sub_section',
-            'lifelines_subsection_variable',
-            'lifelines_tree',
-            'lifelines_variable',
-            'lifelines_variable_enum',
-            'lifelines_variant',
-            'lifelines_who',
-            'lifelines_who_when'
-        ]
+class UploadError(Exception):
+    pass
 
-    def delete_molgenis_entities(self):
-        log.info('[upload] delete old dataset from molgenis')
-        batch_del_endpoint = '%s/api/v2/sys_md_EntityType' % self.config['molgenis']['hostname']
 
-        res = requests.delete(
-            batch_del_endpoint, headers=self.json_headers, data=json.dumps({'entityIds': self.entities})
-        )
-        res.raise_for_status()
+def connect(config):
+    if not config.molgenis_token:
+        raise UploadError('No MOLGENIS token. Set MOLGENIS_TOKEN, or molgenis.token in config.json')
+    return Client(url=config.molgenis_url, token=config.molgenis_token)
 
-    def set_entities_permissions(self):
-        log.info('[upload] adjust entity permissions')
 
-        entitytype_permissions = {
-            'objects': [
-                {'objectId': 'lifelines_age_group', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_assessment', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_gender_group', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_section', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_sub_section', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_subsection_variable', 'permissions': [
-                    {'role': 'ANONYMOUS', 'permission': 'READ'}
-                ]},
-                {'objectId': 'lifelines_tree', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_variable', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_variable_enum', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_variant', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'READ'}]},
-                {'objectId': 'lifelines_who', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'COUNT'}]},
-                {'objectId': 'lifelines_who_when', 'permissions': [{'role': 'ANONYMOUS', 'permission': 'COUNT'}]},
-            ]
-        }
+def removed_rows(table_name, table, existing, max_removed_fraction):
+    """Return the keys that are in MOLGENIS but no longer in the new data, marked for deletion."""
+    keys = TABLE_KEYS[table_name]
+    existing = existing[keys].astype(str)
+    new = table[keys].astype(str)
+    merged = existing.merge(new, on=keys, how='left', indicator=True)
+    removed = merged.loc[merged['_merge'] == 'left_only', keys]
+    if len(removed) > max_removed_fraction * len(existing):
+        raise UploadError(
+            '%s: the new data removes %d of %d rows. If this is correct, increase max_removed_fraction'
+            % (table_name, len(removed), len(existing)))
+    return removed.assign(mg_delete='true')
 
-        grant_endpoint = '%s/api/permissions/entityType' % self.config['molgenis']['hostname']
-        res = requests.post(grant_endpoint, headers=self.json_headers, data=json.dumps(entitytype_permissions))
-        res.raise_for_status()
 
-    def set_entity_indexing_depth(self, entity_name):
-        log.info('[upload] set indexing depth of subsection_variable to 2')
-        indexing_endpoint = '%s/api/v2/sys_md_EntityType/indexingDepth' % self.config['molgenis']['hostname']
-        indexing_payload = {
-            'entities': [
-                {'id': entity_name, 'indexingDepth': 2}
-            ]
-        }
-        res = requests.put(indexing_endpoint, headers=self.json_headers, data=json.dumps(indexing_payload))
-        res.raise_for_status()
+def _existing_keys(client, schema, table_name):
+    keys = TABLE_KEYS[table_name]
+    # Text, because pandas would turn a name such as '1a' or an empty value into something else.
+    response = client.session.get('%s/%s/api/csv/%s' % (client.url, schema, table_name))
+    response.raise_for_status()
+    if not response.text.strip():
+        return pd.DataFrame(columns=keys, dtype=str)
+    return pd.read_csv(StringIO(response.text), dtype=str, keep_default_na=False, usecols=keys)
 
-    def upload_transformed_data_zip(self):
-        log.info('[upload] upload transform zip to molgenis')
-        files = {'file': open(self.zip_src, 'rb')}
-        multipart_headers = {'x-molgenis-token': self.config['molgenis']['token']}
-        import_endpoint = '%s/plugin/importwizard/importFile?packageId=lifelines' % self.config['molgenis']['hostname']
-        res = requests.post(import_endpoint, headers=multipart_headers, files=files)
-        res.raise_for_status()
 
-        batch_status_endpoint = '%s%s' % (self.config['molgenis']['hostname'], res.text)
+def write_zip(client, config, tables):
+    """Write new, changed and removed rows to one zip, which MOLGENIS imports in one transaction."""
+    config.target_dir.mkdir(parents=True, exist_ok=True)
+    path = config.target_dir / 'lifelines.zip'
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for table_name, table in tables.items():
+            existing = _existing_keys(client, config.schema, table_name)
+            removed = removed_rows(table_name, table, existing, config.max_removed_fraction)
+            log.info('[upload] %s: %d rows, %d to remove', table_name, len(table), len(removed))
+            if not removed.empty:
+                table = pd.concat([table, removed])
+            archive.writestr('%s.csv' % table_name, table.to_csv(index=False))
+    return path
 
-        log.debug('[upload] importing data...')
-        polling.poll(
-            lambda: requests.get(batch_status_endpoint, headers=self.json_headers).json()['status'] != 'RUNNING',
-            step=20,
-            timeout=3600
-        )
-        res = requests.get(batch_status_endpoint, headers=self.json_headers)
-        res.raise_for_status()
 
-        res = res.json()
-        batch_status = res['status']
+def upload_zip(client, schema, path, timeout_seconds):
+    """Upload a zip and wait for the import.
 
-        if batch_status != 'FINISHED':
-            log.error('failed to import: %s' % json.dumps(res))
-            raise Exception('failed to import:\n%s' % json.dumps(res))
+    Does not use Client.upload_file: that polls without a pause, and never ends on other final states than
+    COMPLETED and ERROR.
+    """
+    with open(path, 'rb') as file:
+        response = client.session.post(
+            '%s/%s/api/zip?async=true' % (client.url, schema), files={'file': file})
+    if not response.ok:
+        raise UploadError('Upload failed (%d): %s' % (response.status_code, response.text[:1000]))
+    wait_for_task(client, response.json()['id'], timeout_seconds)
+    log.info('[upload] import into %s completed', schema)
 
-        log.info('[upload] import finished with status: %s' % (batch_status))
-        log.debug('batch response:\n%s' % json.dumps(res))
 
-    def zip_transformed_data(self):
-        log.info('[upload] zip transformed data')
-        attributes_src = os.path.join(self.config['project_dir'], 'meta', 'attributes.tsv')
-        attributes_target = os.path.join(self.config['target_dir'], 'attributes.tsv')
-        copyfile(attributes_src, attributes_target)
+def wait_for_task(client, task_id, timeout_seconds):
+    deadline = time.monotonic() + timeout_seconds
+    unreadable = 0
+    while time.monotonic() < deadline:
+        time.sleep(POLL_SECONDS)
+        # Through GraphQL, because /api/tasks is only for admins and a manager can do the refresh.
+        response = client.session.post(client.api_graphql, json={
+            'query': 'query($id: String) { _tasks(id: $id) { status description } }', 'variables': {'id': task_id}})
+        task = _read_task(response)
+        if task is None:
+            # One failed poll does not mean that the import failed.
+            unreadable += 1
+            if unreadable >= MAX_UNREADABLE_POLLS:
+                raise UploadError('Cannot read the status of import %s: %s' % (task_id, response.text[:500]))
+            continue
+        unreadable = 0
+        if task['status'] == 'COMPLETED':
+            return
+        if task['status'] not in ('WAITING', 'RUNNING'):
+            raise UploadError('Import ended as %s: %s' % (task['status'], task['description']))
+    raise UploadError('Import %s did not finish within %d seconds' % (task_id, timeout_seconds))
 
-        self.zip_src = os.path.join(os.path.join(self.config['project_dir'], 'lifelines.zip'))
-        zipf = zipfile.ZipFile(self.zip_src, 'w', zipfile.ZIP_DEFLATED)
 
-        for filename in os.listdir(self.config['target_dir']):
-            (_, ext) = os.path.splitext(filename)
-            if ext == '.tsv':
-                zipf.write(os.path.join(self.config['target_dir'], filename), filename)
+def _read_task(response):
+    try:
+        return response.json()['data']['_tasks'][0]
+    except (ValueError, KeyError, TypeError, IndexError):
+        return None
 
-        zipf.close()
+
+async def setup_schemas(client, config):
+    """Create the schemas if needed and apply the model, roles and members. Never touches data."""
+    for schema, folder in ((config.schema, 'lifelines'), (config.orders_schema, 'lifelines_orders')):
+        if schema not in client.schema_names:
+            await client.create_schema(name=schema)
+        path = _zip_folder(PROJECT_DIR / 'meta' / folder, config.target_dir / ('%s_model.zip' % folder))
+        upload_zip(client, schema, path, config.upload_timeout_seconds)
+
+
+def _zip_folder(folder, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for file in sorted(Path(folder).glob('*.csv')):
+            archive.write(file, file.name)
+    return target

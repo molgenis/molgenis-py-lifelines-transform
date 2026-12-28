@@ -1,17 +1,18 @@
 {
     "actions": {
         "download": true,
-        "upload": true,
-        "transform": true
+        "upload": true
     },
+    "allow_missing_label": false,
     "catalog_folder": "latest",
-    "debug_mode": false,
     "log_level": "INFO",
+    "max_removed_fraction": 0.2,
     "molgenis": {
         "hostname": "http://localhost:8080",
+        "orders_schema": "LifelinesOrders",
+        "schema": "Lifelines",
         "token": ""
     },
-    "src_dir": "catalog",
     "s3": {
         "accessKey": "molgenis",
         "bucket": "molgenis",
@@ -20,5 +21,6 @@
         "secretKey": "",
         "secure": false
     },
+    "src_dir": "catalog",
     "target_dir": "generated"
 }

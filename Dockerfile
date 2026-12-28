@@ -1,8 +1,9 @@
-FROM molgenis/docker-poetry:latest
+FROM python:3.12-slim
 WORKDIR /usr/src/app
-ENV POETRY_CACHE_DIR /usr/src/app/.cache
 
-COPY . /usr/src/app
-RUN poetry install
+COPY pyproject.toml README.md ./
+COPY lifelines_transform lifelines_transform
+COPY meta meta
+RUN pip install --no-cache-dir .
 
-CMD [ "poetry", "run", "python", "lifelines_transform/main.py"]
+ENTRYPOINT ["python", "-m", "lifelines_transform.main"]

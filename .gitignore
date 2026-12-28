@@ -11,3 +11,6 @@ generated/
 lifelines.zip
 lifelines_transform.egg-info/
 lifelines_transform/__pycache__/
+.venv/
+__pycache__/
+.pytest_cache/

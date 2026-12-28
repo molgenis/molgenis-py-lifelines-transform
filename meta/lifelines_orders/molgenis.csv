@@ -1,0 +1,14 @@
+tableName,tableType,columnName,columnType,key,required,refTable,refBack,refLabel,defaultValue,computed,allowedValues,label,description
+Order,,,,,,,,,,,,,Selection of variables that a researcher requests
+Order,,orderNumber,auto_id,1,true,,,,,"${mg_autoid(format=numbers, length=8)}",,,
+Order,,requestId,string,,,,,,,,,,Order number as known by Lifelines. Editable and not unique. Sent to the data platform as orderId
+Order,,name,string,,,,,,,,,,
+Order,,projectNumber,string,,,,,,,,,project number,
+Order,,state,enum,,true,,,,Draft,,"Draft,Submitted,Approved,Rejected",,
+Order,,contents,json,,true,,,,,,,,"Cart: selected variables per assessment, and filters. Holds ids instead of references, so that a refresh of the catalogue never changes an order"
+Order,,applicationForm,file,,,,,,,,,application form,Word or text file to describe the request
+Order,,user,string,,,,,,,,,,
+Order,,email,email,,,,,,,,,,
+Order,,creationDate,datetime,,,,,,=new Date().toISOString(),,,,
+Order,,updateDate,datetime,,,,,,,,,,
+Order,,submissionDate,datetime,,,,,,,,,,
