@@ -1,17 +1,20 @@
 {
     "actions": {
         "download": true,
+        "transform": true,
         "upload": true
     },
     "allow_missing_label": false,
     "catalog_folder": "latest",
+    "debug_mode": false,
     "log_level": "INFO",
     "max_removed_fraction": 0.2,
     "molgenis": {
         "hostname": "http://localhost:8080",
         "orders_schema": "LifelinesOrders",
         "schema": "Lifelines",
-        "token": ""
+        "token": "",
+        "version": "emx2"
     },
     "s3": {
         "accessKey": "molgenis",

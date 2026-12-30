@@ -125,7 +125,7 @@ async def setup_schemas(client, config):
     for schema, folder in ((config.schema, 'lifelines'), (config.orders_schema, 'lifelines_orders')):
         if schema not in client.schema_names:
             await client.create_schema(name=schema)
-        path = _zip_folder(PROJECT_DIR / 'meta' / folder, config.target_dir / ('%s_model.zip' % folder))
+        path = _zip_folder(PROJECT_DIR / 'meta' / 'emx2' / folder, config.target_dir / ('%s_model.zip' % folder))
         upload_zip(client, schema, path, config.upload_timeout_seconds)
 
 

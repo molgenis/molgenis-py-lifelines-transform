@@ -30,6 +30,8 @@ python = ">=3.10,<4.0"
 minio = "^7.2"
 molgenis-emx2-pyclient = ">=13.204"
 pandas = ">=2.2,<4.0"
+polling = "^0.3.1"
+requests = "^2.22"
 
 [tool.poetry.dev-dependencies]
 flake8 = "^7.0"

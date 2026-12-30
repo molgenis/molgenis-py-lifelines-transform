@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lifelines_transform import upload
+from lifelines_transform.emx2 import upload
 from lifelines_transform.config import Config
 
 

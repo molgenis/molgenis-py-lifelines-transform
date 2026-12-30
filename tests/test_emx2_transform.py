@@ -3,8 +3,8 @@ import csv
 import pandas as pd
 import pytest
 
-from lifelines_transform.transform import Source, SourceDataError, transform
-from lifelines_transform.upload import UploadError, removed_rows
+from lifelines_transform.emx2.transform import Source, SourceDataError, transform
+from lifelines_transform.emx2.upload import UploadError, removed_rows
 from tools.synthetic import generate
 
 

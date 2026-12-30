@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from lifelines_transform.transform import Source, transform
+from lifelines_transform.emx2.transform import Source, transform
 from tools.synthetic import write
 
 PARTICIPANTS = 2000
