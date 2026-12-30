@@ -1,0 +1,44 @@
+tableName,tableType,columnName,columnType,key,required,refTable,refBack,refLabel,defaultValue,computed,allowedValues,label,description
+Age group,ONTOLOGIES,,,,,,,,,,,,Age categories at the time of an assessment
+Gender,ONTOLOGIES,,,,,,,,,,,,Gender of a participant
+Assessment,,,,,,,,,,,,,"Measurement round, for example 1a or 2a"
+Assessment,,id,int,1,true,,,,,,,,
+Assessment,,name,string,2,true,,,,,,,,
+Variant,,,,,,,,,,,,,Version of a questionnaire or measurement used in an assessment
+Variant,,id,int,1,true,,,,,,,,
+Variant,,name,string,,,,,,,,,,
+Variant,,assessment_id,select,,true,Assessment,,${name},,,,assessment,
+Section,,,,,,,,,,,,,Top level of the variable tree
+Section,,name,string,1,true,,,,,,,,
+Subsection,,,,,,,,,,,,,Second level of the variable tree
+Subsection,,name,string,1,true,,,,,,,,
+Subsection,,sections,multiselect,,true,Section,,,,,,,Sections that show this subsection
+Subsection,,wiki,hyperlink,,,,,,,,,,Lifelines wiki page with more information
+Variable,,,,,,,,,,,,,Variable that can be ordered in the webshop
+Variable,,id,int,1,true,,,,,,,,
+Variable,,name,string,,true,,,,,,,,
+Variable,,label,string,,,,,,,,,,
+Variable,,definition_en,text,,,,,,,,,definition (EN),
+Variable,,definition_nl,text,,,,,,,,,definition (NL),
+Variable,,subsections,multiselect,,,Subsection,,,,,,,Subsections that show this variable
+Variable,,variants,multiselect,,,Variant,,${id},,,,,Variants in which this variable was collected
+Variable,,subvariable_of,select,,,Variable,,${id},,,,subvariable of,Variable that this variable is a subvariable of
+Variable,,subvariables,refback,,,Variable,subvariable_of,,,,,,Variables that are a subvariable of this variable
+Variable,,options,refback,,,Variable enum,variable,,,,,,Allowed values of this variable
+Variable enum,,,,,,,,,,,,,Allowed value of a variable
+Variable enum,,variable,select,1,true,Variable,,${id},,,,,Variable that this is an enum option of
+Variable enum,,code,int,1,true,,,,,,,,Code for this option
+Variable enum,,label_en,string,,,,,,,,,label (EN),
+Variable enum,,label_nl,string,,,,,,,,,label (NL),
+Who,,,,,,,,,,,,,"Participants, without any source identifier. Not readable for visitors: they only get rounded counts"
+Who,,ll_nr,int,1,true,,,,,,,,"Row number, generated on every import. Does not identify the same participant over time"
+Who,,gender_group,ontology,,true,Gender,,,,,,,
+Who,,age_group_at_1a,ontology,,,Age group,,,,,,,
+Who,,age_group_at_2a,ontology,,,Age group,,,,,,,
+Who,,age_group_at_3a,ontology,,,Age group,,,,,,,
+Who,,year_of_birth,int,,true,,,,,,,,
+Who,,subcohortgwas_group,bool,,true,,,,,,,,
+Who,,subcohortugli_group,bool,,true,,,,,,,,
+Who,,subcohortdeep_group,bool,,true,,,,,,,,
+Who,,subcohortdag3_group,bool,,true,,,,,,,,
+Who,,variants,multiselect,,,Variant,,${id},,,,,Variants in which this participant took part
